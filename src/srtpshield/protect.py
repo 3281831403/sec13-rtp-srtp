@@ -28,11 +28,13 @@ MAX_PACKET = 1200
 MAX_SEQ = 0xFFFF
 MAX_ROC = 0xFFFFFFFF
 MAX_SSRC = 0xFFFFFFFF
+MAX_CSRCS = 15
 WINDOW = 64
 MASK = (1 << 64) - 1
 MASTER_HEX = 32
 SALT_HEX = 28
 MAX_BATCH = 32
+HEX_DIGITS = "0123456789abcdef"
 
 
 def _bytes(value, low, high=MAX_PACKET):
@@ -46,9 +48,18 @@ def _bytes(value, low, high=MAX_PACKET):
 def _hex(value, size):
     if not isinstance(value, str) or len(value) != size:
         raise ValueError(ERROR)
-    if any(char not in "0123456789abcdef" for char in value):
+    if any(char not in HEX_DIGITS for char in value):
         raise ValueError(ERROR)
     return value
+
+
+def _is_lower_hex(value):
+    return (
+        isinstance(value, str)
+        and len(value) >= 2
+        and len(value) % 2 == 0
+        and all(char in HEX_DIGITS for char in value)
+    )
 
 
 def _int(value, high):
@@ -96,9 +107,13 @@ def parse_packet(raw):
     """Decode one RTP packet with its optional sources, extension and padding."""
     body = _bytes(raw, 12)
     first = body[0]
+    if (first >> 6) != 2:
+        raise ValueError(ERROR)
     padding = bool(first & 0x20)
     extension = bool(first & 0x10)
     csrc_count = first & 0x0F
+    if csrc_count > MAX_CSRCS:
+        raise ValueError(ERROR)
     marker = bool(body[1] & 0x80)
     payload_type = body[1] & 0x7F
     sequence = int.from_bytes(body[2:4], "big")
@@ -114,6 +129,8 @@ def parse_packet(raw):
         ext_profile = int.from_bytes(body[header:header + 2], "big")
         ext_words = int.from_bytes(body[header + 2:header + 4], "big")
         header += 4 + 4 * ext_words
+        if header > len(body):
+            raise ValueError(ERROR)
     else:
         ext_profile = 0
         ext_words = 0
@@ -123,7 +140,9 @@ def parse_packet(raw):
         if not tail:
             raise ValueError(ERROR)
         padded = tail[-1]
-        tail = tail[:-padded]
+        if padded < 1 or padded > len(tail):
+            raise ValueError(ERROR)
+        tail = tail[: len(tail) - padded]
     return {
         "version": 2,
         "padding": padded,
@@ -155,9 +174,9 @@ def derive_keys(master, salt, ssrc, suite=DEFAULT_SUITE):
     ssrc = _int(ssrc, MAX_SSRC)
     return {
         "suite": suite,
-        "enc": _kdf(master, salt, ssrc, b"auth")[:32],
+        "enc": _kdf(master, salt, ssrc, b"enc")[:32],
         "salt": _kdf(master, salt, ssrc, b"slt")[:28],
-        "auth": _kdf(master, salt, ssrc, b"enc")[:40],
+        "auth": _kdf(master, salt, ssrc, b"auth")[:40],
     }
 
 
@@ -169,8 +188,9 @@ def make_tag(keys, suite, roc, raw):
         raise ValueError(ERROR)
     roc = _int(roc, MAX_ROC)
     body = _bytes(raw, 12)
-    covered = roc.to_bytes(4, "big") + body[12:]
-    digest = hmac.new(bytes.fromhex(keys["auth"]), covered, hashlib.sha256).hexdigest()
+    auth_key = bytes.fromhex(keys["auth"])
+    covered = roc.to_bytes(4, "big") + body
+    digest = hmac.new(auth_key, covered, hashlib.sha256).hexdigest()
     return digest[:2 * TAGS[suite]]
 
 
@@ -182,26 +202,29 @@ def replay_check(state, ssrc, seq, roc):
     seq = _int(seq, MAX_SEQ)
     roc = _int(roc, MAX_ROC)
     windows = dict(state["windows"])
-    current, highest, bits = windows.get(ssrc, (-1, -1, 0))
-    if roc < current:
-        return {"state": "rejected", "reason": "stale", "out": {}, "window": ""}
-    if roc > current:
-        current, highest, bits = roc, highest, bits
-    elif highest < 0:
-        highest, bits = seq, 1
-    elif seq > highest:
-        bits = ((bits << (seq - highest)) | 1) & MASK
-        highest = seq
-    elif seq == highest:
-        return {"state": "rejected", "reason": "replay", "out": {}, "window": ""}
+    if ssrc not in windows:
+        current, highest, bits = roc, seq, 1
     else:
-        offset = highest - seq
-        if offset > WINDOW:
+        current, highest, bits = windows[ssrc]
+        if roc < current:
             return {"state": "rejected", "reason": "stale", "out": {}, "window": ""}
-        mark = 1 << offset
-        if bits & mark:
+        if roc > current:
+            if roc != current + 1:
+                return {"state": "rejected", "reason": "counter_skip", "out": {}, "window": ""}
+            current, highest, bits = roc, seq, 1
+        elif seq > highest:
+            bits = ((bits << (seq - highest)) | 1) & MASK
+            highest = seq
+        elif seq == highest:
             return {"state": "rejected", "reason": "replay", "out": {}, "window": ""}
-        bits |= mark
+        else:
+            offset = highest - seq
+            if offset >= WINDOW:
+                return {"state": "rejected", "reason": "stale", "out": {}, "window": ""}
+            mark = 1 << offset
+            if bits & mark:
+                return {"state": "rejected", "reason": "replay", "out": {}, "window": ""}
+            bits |= mark
     windows[ssrc] = (current, highest, bits)
     out = dict(state)
     out["windows"] = windows
@@ -256,6 +279,8 @@ def unprotect(state, record):
     if not isinstance(record, str) or record.count(":") != 1:
         return _refuse("parse", "malformed_record", state)
     body, _, tag = record.partition(":")
+    if not _is_lower_hex(body):
+        return _refuse("parse", "malformed_record", state)
     try:
         raw = bytes.fromhex(body)
         packet = parse_packet(raw)
@@ -266,7 +291,9 @@ def unprotect(state, record):
     except (KeyError, ValueError):
         return _refuse("keys", "malformed_key", state)
     expected = make_tag(keys, state["suite"], state["roc"], raw)
-    if not expected:
+    if len(tag) != len(expected) or any(char not in HEX_DIGITS for char in tag):
+        return _refuse("protect", "bad_tag", state)
+    if not hmac.compare_digest(tag, expected):
         return _refuse("protect", "bad_tag", state)
     verdict = replay_check(state, packet["ssrc"], packet["seq"], state["roc"])
     if verdict["state"] != "ok":
@@ -299,12 +326,14 @@ def run_batch(state, records):
         }
     if not isinstance(records, (list, tuple)) or not 1 <= len(records) <= MAX_BATCH:
         raise ValueError(ERROR)
+    snapshot = {key: value for key, value in state["windows"].items()}
     work = state
     accepted = []
     payloads = []
     for record in records:
         verdict = unprotect(work, record)
         if verdict["state"] != "accepted":
+            state["windows"] = {key: value for key, value in snapshot.items()}
             return {
                 "state": "rejected",
                 "stage": verdict["stage"],
@@ -312,11 +341,13 @@ def run_batch(state, records):
                 "stages": list(STAGES[: STAGES.index(verdict["stage"])]),
                 "accepted": (),
                 "payloads": (),
-                "windows": {key: value for key, value in work["windows"].items()},
+                "windows": {key: value for key, value in snapshot.items()},
             }
         work = verdict["out"]
         accepted.append((verdict["ssrc"], verdict["seq"]))
         payloads.append(verdict["payload"])
+    final_windows = {key: value for key, value in work["windows"].items()}
+    state["windows"] = final_windows
     return {
         "state": "delivered",
         "stage": "report",
@@ -324,5 +355,5 @@ def run_batch(state, records):
         "stages": list(STAGES),
         "accepted": tuple(accepted),
         "payloads": tuple(payloads),
-        "windows": {key: value for key, value in work["windows"].items()},
+        "windows": final_windows,
     }
